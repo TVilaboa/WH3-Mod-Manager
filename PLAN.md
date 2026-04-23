@@ -4,7 +4,7 @@ _Last updated: 2026-04-21 • Target game: Total War: Warhammer 3 (AppID 1142710
 
 ## 0. One-paragraph summary
 
-WH3-Mod-Manager already does much more than a shallow filename check: it ships **7 detectors** (file overlap, DB PK collisions, FK/missing-reference validation, unique numeric-ID collisions, Lua listener-name collisions, XML/Lua syntax, file-to-file asset refs) that decode pack files in TypeScript against a bundled `src/schema/schema_wh3.json`. The real problem is that **5 of those 7 detectors never surface in the UI** and that none of them do **column-level divergence analysis on shared primary keys** — which is the exact class of conflict behind your Weather-vs-Day-Night, Ultimate-Lighting-vs-Battle-Weather, and Heraldry-vs-Heraldrize bugs. The revised plan is therefore: **extend, don't replace**. Phase A stays in TypeScript, adds the missing detectors and surfaces the hidden ones in a richer UI, introduces *compat-patch awareness* (suppress A↔B findings when a third mod C reconciles them — validated directly against your "OvN Lost World + Dark Land Orcs Compatibility patch" case), and tiers severity so overhaul mods (SFO, Rome Total War, Millenium) don't drown out real signals. Phase B (optional, later) introduces a Rust `wh3-conflict-core` sidecar for vanilla-baseline diffs, automatic rpfm-schemas updates, and deep semantic rule packs.
+WH3-Mod-Manager already does much more than a shallow filename check: it ships **7 detectors** (file overlap, DB PK collisions, FK/missing-reference validation, unique numeric-ID collisions, Lua listener-name collisions, XML/Lua syntax, file-to-file asset refs) that decode pack files in TypeScript against a bundled `src/schema/schema_wh3.json`. The problem is not a UI-surfacing gap — **all 7 detector outputs already render as tabs in `CompatScreen.tsx`** (corrected 2026-04-22; see §1 Correction note). The real problem is that none of them do **column-level divergence analysis on shared primary keys** — which is the exact class of conflict behind your Weather-vs-Day-Night, Ultimate-Lighting-vs-Battle-Weather, and Heraldry-vs-Heraldrize bugs. The revised plan is therefore: **extend, don't replace**. Phase A stays in TypeScript, adds the missing detectors and surfaces the hidden ones in a richer UI, introduces *compat-patch awareness* (suppress A↔B findings when a third mod C reconciles them — validated directly against your "OvN Lost World + Dark Land Orcs Compatibility patch" case), and tiers severity so overhaul mods (SFO, Rome Total War, Millenium) don't drown out real signals. Phase B (optional, later) introduces a Rust `wh3-conflict-core` sidecar for vanilla-baseline diffs, automatic rpfm-schemas updates, and deep semantic rule packs.
 
 ---
 
@@ -30,15 +30,17 @@ Implications for the plan:
 
 ### What already exists (don't rebuild)
 
+> **Correction (2026-04-22):** The original draft of this table claimed 5 of 7 detector outputs were hidden in the UI. That is incorrect on `master` at the point this branch was cut (`0011d47 update version` + `cd5e207 compat screen improvements`). Every entry below now reflects the actual state of `src/components/CompatScreen.tsx`. The original claim is preserved verbatim in §1 line-50 bullet + §1 "what WH3MM genuinely misses" bullet 6 below, each annotated with the correction; §10 Phase 1 exit criteria are therefore already met and Phase 1 is skipped.
+
 | File (under `src/`) | Lines | What it detects | Surfaced in UI? |
 | --- | --- | --- | --- |
-| `modCompat/packFileCollisions.ts` | 175 | Same filename path shipped by ≥2 packs; flags same-size vs different-size | ✅ CompatScreen tabs |
-| `modCompat/packTableCollisions.ts` | 438 | Primary-key collisions inside decoded DB tables | ✅ CompatScreen tabs |
-| `modCompat/missingDBTableReferences.ts` | 545 | FK integrity via `gameToDBFieldsThatReference` reference graph; finds broken refs across merged mods | ❌ rendered commented out |
-| `modCompat/uniqueDBTableIndices.ts` | 187 | Duplicate numeric IDs in WH3-specific tables | ❌ |
-| `modCompat/scriptFileListenerNames.ts` | 157 | Regex-extracts `core:add_listener` names from Lua; flags collisions | ❌ |
-| `modCompat/fileSyntaxChecks.ts` | 178 | Parses `.variantmeshdefinition` / `.wsmodel` / `.xml.material` with `fast-xml-parser`, Lua with `luaparse`; records parse errors + outbound refs | ❌ |
-| `modCompat/fileToFileReferences.ts` | 89 | Cross-checks outbound asset refs from the above against every mod's `packedFiles` | ❌ |
+| `modCompat/packFileCollisions.ts` | 175 | Same filename path shipped by ≥2 packs; flags same-size vs different-size | ✅ CompatScreen tab "Files" |
+| `modCompat/packTableCollisions.ts` | 438 | Primary-key collisions inside decoded DB tables | ✅ CompatScreen tab "Tables" |
+| `modCompat/missingDBTableReferences.ts` | 545 | FK integrity via `gameToDBFieldsThatReference` reference graph; finds broken refs across merged mods | ✅ CompatScreen tab "Missing Keys" |
+| `modCompat/uniqueDBTableIndices.ts` | 187 | Duplicate numeric IDs in WH3-specific tables | ✅ CompatScreen tab "Duplicate Keys" |
+| `modCompat/scriptFileListenerNames.ts` | 157 | Regex-extracts `core:add_listener` names from Lua; flags collisions | ✅ CompatScreen tab "Duplicate Listener Names" |
+| `modCompat/fileSyntaxChecks.ts` | 178 | Parses `.variantmeshdefinition` / `.wsmodel` / `.xml.material` with `fast-xml-parser`, Lua with `luaparse`; records parse errors + outbound refs | ✅ CompatScreen tab "File Errors" |
+| `modCompat/fileToFileReferences.ts` | 89 | Cross-checks outbound asset refs from the above against every mod's `packedFiles` | ✅ CompatScreen tab "Missing Files" |
 | `modCompat/packFileCompatManager.ts` | 102 | Orchestrator; returns `PackCollisions` struct with all 7 result arrays | Entry point |
 
 ### What WH3MM uses under the hood
@@ -47,7 +49,7 @@ Implications for the plan:
 - **Schema**: static, bundled at `src/schema/schema_wh3.json` — a TypeScript-friendly port of rpfm-schemas. Not auto-updated with upstream.
 - **State**: Redux Toolkit. `store.ts` is 13 lines; all state lives in `appSlice.ts` (1715 lines). Mod type has an explicit optional `loadOrder: number` field; array order in `currentPreset.mods` is kept in sync with `loadOrder` and is what `used_mods.txt` is written from (`ipcMainListeners.ts` around 7977–7988).
 - **IPC**: channel `"getCompatData"` (ipcMainListeners.ts:4382–4428) runs the full analysis on demand, streams `"setPackCollisionsCheckProgress"` events, ends with `"setPackCollisions"`. Result cached by mod-list signature.
-- **Existing UI**: `CompatScreen.tsx` reads `packCollisions` from Redux and renders **only** `packFileCollisions` + `packTableCollisions` (the `missingTableReferences` render is commented out).
+- **Existing UI**: `src/components/CompatScreen.tsx` reads `packCollisions` from Redux and renders all 7 detector outputs as tabs: Files, Tables, Missing Keys, Duplicate Keys, Duplicate Listener Names, File Errors, Missing Files, plus a Help tab. ~~renders **only** `packFileCollisions` + `packTableCollisions` (the `missingTableReferences` render is commented out)~~ — the original draft claim; corrected 2026-04-22.
 
 ### Before-baseline: the actual CompatScreen output today (124 enabled mods)
 
@@ -84,7 +86,7 @@ These are the gaps that line up with your real-world conflict list:
 3. **No Lua AST.** Listener detection is a regex. Same function body vs different body, monkey-patches, nested hooks all look identical.
 4. **No compat-patch awareness.** If mod C exists specifically to reconcile A and B (your "OvN Lost World + Dark Land Orcs Compatibility patch"), the analyzer should recognize that C's overrides cancel out the A↔B disagreement and demote those findings.
 5. **No overhaul awareness / severity tiering.** SFO Grimhammer III, Total War: ROMEHAMMER, TW Millennium: Modern Warfare, Total War Legacy, Hecleas Grand Strategy all touch huge swaths of the game. Their findings dominate the report with mostly expected overlaps. We need to (a) detect "overhaul" mods via a footprint heuristic and (b) re-weight severity accordingly.
-6. **5 of 7 detector results never shown.** FK integrity, numeric-ID collisions, Lua listener collisions, syntax errors, missing asset refs — all computed today, all invisible.
+6. ~~**5 of 7 detector results never shown.** FK integrity, numeric-ID collisions, Lua listener collisions, syntax errors, missing asset refs — all computed today, all invisible.~~ — **Corrected 2026-04-22:** all 7 detector outputs are in fact already rendered as tabs in `src/components/CompatScreen.tsx`. The gap this bullet described does not exist. The signal-to-noise problem (24,636 raw findings) is real; the rendering problem is not. Phase 1 in §10 was written against this incorrect premise and is therefore skipped; the rest of §10 is unchanged.
 7. **Schema staleness.** `schema_wh3.json` is a snapshot; upstream `rpfm-schemas` moves. When CA patches a table, WH3MM silently fails to decode until someone updates the bundle.
 
 ---
@@ -427,7 +429,7 @@ These cases drive both unit tests (with synthesized packs) and the manual eval i
 | Phase | Deliverable | Exit criteria |
 | --- | --- | --- |
 | 0. Setup | Fork building on a Windows dev box; CompatScreen renders existing findings on 124-mod list | Baseline screenshots captured (✅ done); Workshop IDs mapped for test corpus (✅ mostly done) |
-| 1. Surface hidden detectors | Extend CompatScreen to render the 5 currently-hidden detector outputs | User can see all 7 existing outputs with existing layout style; no new logic |
+| 1. ~~Surface hidden detectors~~ **Skipped (already satisfied on `master`).** | ~~Extend CompatScreen to render the 5 currently-hidden detector outputs~~ | ~~User can see all 7 existing outputs with existing layout style; no new logic~~ — all 7 already render; verified 2026-04-22 against `cd5e207`. |
 | 2. Intra-mod & DLC-coexistence suppression (§4.7) + vanilla-baseline loader v1 (§5) | Cheap filter rules in `packFileCompatManager.ts`; **and** the §5 vanilla-baseline loader at _presence-only_ fidelity (knows whether a `{table, PK}` exists in vanilla, not the column values yet). Column-value extraction for the full diff follows in Phase 4. Populates the SQLite cache at `%AppData%/wh3mm/conflict-analyzer/vanilla.sqlite` keyed by vanilla pack hashes. | Duplicate Keys count drops from 9539 to <2000; Listener Names count drops from 15 to 0 on self-listeners; Missing Files drops where the reference target exists in the same pack; first-run baseline build completes with a progress indicator and is cached for subsequent runs |
 | 3. Severity ranker v1 (§4.5) | Central `severityRanker.ts`; tier every existing and suppressed finding; severity filter in UI | Default Critical+High view ≤ 500 findings on the 124-mod set (down from 24,636 raw) |
 | 4. Column-level diff (§4.1) | `columnLevelDiff.ts` + vanilla-baseline loader v2 (upgrade from Phase 2's presence-only loader to full column-value extraction) | Campaign Day-Night ↔ Campaign Weather Overhaul case yields `High` column conflict on a campaign-env table (requires a test-modlist snapshot with 2998630271 enabled — see §8a); Ultimate Lighting 2.0 ↔ Battle Weather Overhaul yields `High` column conflict on a battle-env / lighting-palette table (snapshot with 2.0 enabled); Heraldry ↔ Unique_Faction_UI_III case identifies contested UI asset rows (when both enabled) |
