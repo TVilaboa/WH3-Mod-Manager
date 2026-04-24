@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  applySeverityFilter,
   emptyAnnotations,
   emptyHistogram,
   fileAnalysisErrorKey,
@@ -434,5 +435,245 @@ describe("rankPackCollisions", () => {
     expect(input.severityHistogram).toBeUndefined();
     expect(input.severityAnnotations).toBeUndefined();
     expect(input.uniqueIdsCollisions["mod_a.pack"]).toEqual([coll]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// applySeverityFilter — UI filter helper
+// ---------------------------------------------------------------------------
+
+/**
+ * Build a fully-populated PackCollisions (+ ranked annotations/histogram) with
+ * one finding per detector so filter tests can pick any single tier and check
+ * that the corresponding bucket survives while the others drain.
+ */
+const makePopulatedRanked = (): PackCollisions => {
+  const uniqColl = makeUniqueIdsCollision({
+    firstPackName: "mod_a.pack",
+    secondPackName: "mod_b.pack",
+    tableName: "units_tables",
+    fieldName: "id",
+    value: makeUniqueId({ value: "42", packName: "mod_a.pack" }),
+    valueTwo: makeUniqueId({ value: "42", packName: "mod_b.pack" }),
+  });
+  const listenerColl = makeListenerCollision({
+    firstPackName: "mod_a.pack",
+    secondPackName: "mod_b.pack",
+    value: makeListener({ value: "Foo", packName: "mod_a.pack" }),
+    valueTwo: makeListener({ value: "Foo", packName: "mod_b.pack" }),
+  });
+  const raw: PackCollisions = {
+    packFileCollisions: [
+      { firstPackName: "a.pack", secondPackName: "b.pack", fileName: "same.png", areSameSize: true }, // Info
+      { firstPackName: "a.pack", secondPackName: "b.pack", fileName: "diff.png", areSameSize: false }, // Medium
+    ],
+    packTableCollisions: [
+      {
+        firstPackName: "a.pack",
+        secondPackName: "b.pack",
+        fileName: "db/units_tables/data__",
+        secondFileName: "db/units_tables/data__",
+        key: "key",
+        value: "u1",
+      }, // Medium
+    ],
+    missingTableReferences: {
+      "mod_a.pack": [
+        {
+          originDBFileName: "units_tables",
+          targetDBFileName: "unit_stats_land_tables",
+          value: "my_unit",
+          originFieldName: "stats_ref",
+          targetFieldName: "key",
+          originFileSuffix: "data__",
+        }, // Medium
+      ],
+    },
+    uniqueIdsCollisions: {
+      "mod_a.pack": [uniqColl], // Critical (deduped across both buckets)
+      "mod_b.pack": [uniqColl],
+    },
+    scriptListenerCollisions: {
+      "mod_a.pack": [listenerColl], // Medium (deduped across both buckets)
+      "mod_b.pack": [listenerColl],
+    },
+    packFileAnalysisErrors: {
+      "mod_a.pack": {
+        "script/foo.lua": [
+          { msg: "bad", packName: "mod_a.pack", packFileName: "script/foo.lua" }, // Critical
+        ],
+      },
+    },
+    missingFileRefs: {
+      "mod_a.pack": {
+        "ui/skins/mod_a.xml": [
+          {
+            reference: "ui/skins/foo.png",
+            packName: "mod_a.pack",
+            packFileName: "ui/skins/mod_a.xml",
+          }, // High
+        ],
+      },
+    },
+  };
+  const { histogram, annotations } = rankPackCollisions(raw);
+  return { ...raw, severityHistogram: histogram, severityAnnotations: annotations };
+};
+
+describe("applySeverityFilter", () => {
+  it('"All" is a zero-copy passthrough', () => {
+    const input = makePopulatedRanked();
+    const out = applySeverityFilter(input, "All");
+    expect(out).toBe(input);
+  });
+
+  it("returns input unchanged when severityAnnotations are missing (legacy data)", () => {
+    const input: PackCollisions = {
+      ...makePopulatedRanked(),
+      severityAnnotations: undefined,
+    };
+    const out = applySeverityFilter(input, "Critical");
+    expect(out).toBe(input);
+  });
+
+  it("Critical filter keeps only Critical findings across every detector bucket", () => {
+    const input = makePopulatedRanked();
+    const out = applySeverityFilter(input, "Critical");
+
+    // Flat arrays: both packFile entries are Info/Medium → both drop.
+    expect(out.packFileCollisions).toEqual([]);
+    expect(out.packTableCollisions).toEqual([]);
+
+    // Medium-only bucket drains entirely (and the pack key drops).
+    expect(out.missingTableReferences).toEqual({});
+    expect(out.scriptListenerCollisions).toEqual({});
+
+    // Critical survives — uniqueIds dedup is by KEY, but the outer Record
+    // still has both pack entries because each independently filtered to a
+    // non-empty array.
+    expect(Object.keys(out.uniqueIdsCollisions).sort()).toEqual(["mod_a.pack", "mod_b.pack"]);
+    expect(out.uniqueIdsCollisions["mod_a.pack"]).toHaveLength(1);
+    expect(out.uniqueIdsCollisions["mod_b.pack"]).toHaveLength(1);
+
+    // Nested Critical survives intact.
+    expect(out.packFileAnalysisErrors["mod_a.pack"]["script/foo.lua"]).toHaveLength(1);
+
+    // Nested High drains.
+    expect(out.missingFileRefs).toEqual({});
+  });
+
+  it("High filter keeps only missingFileRefs in this fixture", () => {
+    const input = makePopulatedRanked();
+    const out = applySeverityFilter(input, "High");
+
+    expect(out.packFileCollisions).toEqual([]);
+    expect(out.packTableCollisions).toEqual([]);
+    expect(out.missingTableReferences).toEqual({});
+    expect(out.uniqueIdsCollisions).toEqual({});
+    expect(out.scriptListenerCollisions).toEqual({});
+    expect(out.packFileAnalysisErrors).toEqual({});
+
+    expect(Object.keys(out.missingFileRefs)).toEqual(["mod_a.pack"]);
+    expect(out.missingFileRefs["mod_a.pack"]["ui/skins/mod_a.xml"]).toHaveLength(1);
+  });
+
+  it("Medium filter keeps one of two packFileCollisions (the non-same-size one) and table/ref/listener Mediums", () => {
+    const input = makePopulatedRanked();
+    const out = applySeverityFilter(input, "Medium");
+
+    expect(out.packFileCollisions).toHaveLength(1);
+    expect(out.packFileCollisions[0].fileName).toBe("diff.png");
+
+    expect(out.packTableCollisions).toHaveLength(1);
+    expect(Object.keys(out.missingTableReferences)).toEqual(["mod_a.pack"]);
+    expect(Object.keys(out.scriptListenerCollisions).sort()).toEqual([
+      "mod_a.pack",
+      "mod_b.pack",
+    ]);
+
+    // Critical/High/Info drain out.
+    expect(out.uniqueIdsCollisions).toEqual({});
+    expect(out.packFileAnalysisErrors).toEqual({});
+    expect(out.missingFileRefs).toEqual({});
+  });
+
+  it("Info filter keeps only the same-size packFileCollision", () => {
+    const input = makePopulatedRanked();
+    const out = applySeverityFilter(input, "Info");
+
+    expect(out.packFileCollisions).toHaveLength(1);
+    expect(out.packFileCollisions[0].fileName).toBe("same.png");
+    expect(out.packTableCollisions).toEqual([]);
+    expect(out.missingTableReferences).toEqual({});
+    expect(out.uniqueIdsCollisions).toEqual({});
+    expect(out.scriptListenerCollisions).toEqual({});
+    expect(out.packFileAnalysisErrors).toEqual({});
+    expect(out.missingFileRefs).toEqual({});
+  });
+
+  it("Low filter yields empty buckets when no Low findings exist", () => {
+    const input = makePopulatedRanked();
+    const out = applySeverityFilter(input, "Low");
+
+    expect(out.packFileCollisions).toEqual([]);
+    expect(out.packTableCollisions).toEqual([]);
+    expect(out.missingTableReferences).toEqual({});
+    expect(out.uniqueIdsCollisions).toEqual({});
+    expect(out.scriptListenerCollisions).toEqual({});
+    expect(out.packFileAnalysisErrors).toEqual({});
+    expect(out.missingFileRefs).toEqual({});
+  });
+
+  it("carries severityHistogram + severityAnnotations through unchanged so UI can show unfiltered totals", () => {
+    const input = makePopulatedRanked();
+    const out = applySeverityFilter(input, "Critical");
+    expect(out.severityHistogram).toBe(input.severityHistogram);
+    expect(out.severityAnnotations).toBe(input.severityAnnotations);
+  });
+
+  it("does not mutate the input PackCollisions", () => {
+    const input = makePopulatedRanked();
+    const beforeFiles = [...input.packFileCollisions];
+    const beforeMissing = JSON.parse(JSON.stringify(input.missingFileRefs));
+    const beforeUniq = JSON.parse(JSON.stringify(input.uniqueIdsCollisions));
+    applySeverityFilter(input, "Critical");
+    expect(input.packFileCollisions).toEqual(beforeFiles);
+    expect(input.missingFileRefs).toEqual(beforeMissing);
+    expect(input.uniqueIdsCollisions).toEqual(beforeUniq);
+  });
+
+  it("drops empty nested file buckets but keeps pack buckets with at least one surviving file", () => {
+    // Construct: one pack with two files — one file has a Critical error,
+    // the other only a High-ish error. We model that with two nested fileAnalysisErrors,
+    // but fileAnalysisError is always Critical, so we use missingFileRefs (High)
+    // vs a fake-but-unannotated key path instead. Simpler: two pack keys where
+    // only one has Critical content after filtering; the other should vanish.
+    const input: PackCollisions = {
+      ...emptyCollisions(),
+      packFileAnalysisErrors: {
+        "mod_a.pack": {
+          "script/a.lua": [{ msg: "x", packName: "mod_a.pack", packFileName: "script/a.lua" }],
+        },
+        "mod_b.pack": {
+          "script/b.lua": [{ msg: "y", packName: "mod_b.pack", packFileName: "script/b.lua" }],
+        },
+      },
+    };
+    const { histogram, annotations } = rankPackCollisions(input);
+    // Drop one annotation so that pack filter empties it out.
+    const bKey = fileAnalysisErrorKey("mod_b.pack", "script/b.lua", {
+      msg: "y",
+      packName: "mod_b.pack",
+      packFileName: "script/b.lua",
+    });
+    delete annotations.packFileAnalysisErrors[bKey];
+
+    const withAnnotations: PackCollisions = {
+      ...input,
+      severityHistogram: histogram,
+      severityAnnotations: annotations,
+    };
+    const out = applySeverityFilter(withAnnotations, "Critical");
+    expect(Object.keys(out.packFileAnalysisErrors)).toEqual(["mod_a.pack"]);
   });
 });

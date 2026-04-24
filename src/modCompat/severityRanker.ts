@@ -235,3 +235,94 @@ export function rankPackCollisions(packCollisions: PackCollisions): RankResult {
 
   return { histogram, annotations };
 }
+
+// ---------------------------------------------------------------------------
+// UI filter — returns a new PackCollisions with each detector's findings
+// narrowed to those matching `selectedSeverity`. Pure: never mutates input.
+// Gracefully no-ops when annotations are missing (old data) or when the
+// filter is "All" — those paths are the common steady-state hot path, so
+// keep them zero-copy.
+// ---------------------------------------------------------------------------
+
+export type SeverityFilter = Severity | "All";
+
+export function applySeverityFilter(
+  packCollisions: PackCollisions,
+  selected: SeverityFilter
+): PackCollisions {
+  if (selected === "All") return packCollisions;
+  if (!packCollisions.severityAnnotations) return packCollisions;
+  const ann = packCollisions.severityAnnotations;
+  const keep = (tier: Severity | undefined) => tier === selected;
+
+  // Flat arrays: plain filter.
+  const packFileCollisions = packCollisions.packFileCollisions.filter((c) =>
+    keep(ann.packFileCollisions[packFileCollisionKey(c)])
+  );
+  const packTableCollisions = packCollisions.packTableCollisions.filter((c) =>
+    keep(ann.packTableCollisions[packTableCollisionKey(c)])
+  );
+
+  // Flat Record<PackName, T[]>: rebuild with filtered arrays, drop empties
+  // so the UI's count reducers don't see vestigial buckets.
+  const missingTableReferences: PackCollisions["missingTableReferences"] = {};
+  for (const [packName, refs] of Object.entries(packCollisions.missingTableReferences)) {
+    const filtered = refs.filter((ref) =>
+      keep(ann.missingTableReferences[missingTableReferenceKey(packName, ref)])
+    );
+    if (filtered.length > 0) missingTableReferences[packName] = filtered;
+  }
+
+  const uniqueIdsCollisions: PackCollisions["uniqueIdsCollisions"] = {};
+  for (const [packName, colls] of Object.entries(packCollisions.uniqueIdsCollisions)) {
+    const filtered = colls.filter((c) => keep(ann.uniqueIdsCollisions[uniqueIdsCollisionKey(c)]));
+    if (filtered.length > 0) uniqueIdsCollisions[packName] = filtered;
+  }
+
+  const scriptListenerCollisions: PackCollisions["scriptListenerCollisions"] = {};
+  for (const [packName, colls] of Object.entries(packCollisions.scriptListenerCollisions)) {
+    const filtered = colls.filter((c) =>
+      keep(ann.scriptListenerCollisions[scriptListenerCollisionKey(c)])
+    );
+    if (filtered.length > 0) scriptListenerCollisions[packName] = filtered;
+  }
+
+  // Nested Record<PackName, Record<fileName, T[]>>: filter the innermost
+  // array; drop empty file buckets; drop empty pack buckets.
+  const packFileAnalysisErrors: PackCollisions["packFileAnalysisErrors"] = {};
+  for (const [packName, fileToErrors] of Object.entries(packCollisions.packFileAnalysisErrors)) {
+    const filteredPack: Record<DBFileName, typeof fileToErrors[string]> = {};
+    for (const [fileName, errors] of Object.entries(fileToErrors)) {
+      const filtered = errors.filter((err) =>
+        keep(ann.packFileAnalysisErrors[fileAnalysisErrorKey(packName, fileName, err)])
+      );
+      if (filtered.length > 0) filteredPack[fileName] = filtered;
+    }
+    if (Object.keys(filteredPack).length > 0) packFileAnalysisErrors[packName] = filteredPack;
+  }
+
+  const missingFileRefs: PackCollisions["missingFileRefs"] = {};
+  for (const [packName, fileToRefs] of Object.entries(packCollisions.missingFileRefs)) {
+    const filteredPack: Record<DBFileName, typeof fileToRefs[string]> = {};
+    for (const [originFile, refs] of Object.entries(fileToRefs)) {
+      const filtered = refs.filter((ref) =>
+        keep(ann.missingFileRefs[missingFileRefKey(packName, originFile, ref)])
+      );
+      if (filtered.length > 0) filteredPack[originFile] = filtered;
+    }
+    if (Object.keys(filteredPack).length > 0) missingFileRefs[packName] = filteredPack;
+  }
+
+  return {
+    ...packCollisions,
+    packFileCollisions,
+    packTableCollisions,
+    missingTableReferences,
+    uniqueIdsCollisions,
+    scriptListenerCollisions,
+    packFileAnalysisErrors,
+    missingFileRefs,
+    // Histogram/annotations carry through unchanged so the UI can still
+    // render the unfiltered counts alongside the filtered view.
+  };
+}

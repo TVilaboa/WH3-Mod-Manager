@@ -16,9 +16,11 @@ import {
   PackName,
   PackTableCollision,
   ScriptListenerCollision,
+  Severity,
   UniqueIdsCollision,
 } from "../packFileTypes";
 import { setPackCollisions } from "../appSlice";
+import { applySeverityFilter, SEVERITY_ORDER, SeverityFilter } from "../modCompat/severityRanker";
 import groupBy from "object.groupby";
 import { useLocalizations } from "../localizationContext";
 import { vanillaPackNames } from "../supportedGames";
@@ -38,7 +40,7 @@ const fileNameToIcon = (packFileName: string) => {
 
 const CompatScreen = memo(() => {
   const dispatch = useAppDispatch();
-  const packCollisions = useAppSelector((state) => state.app.packCollisions);
+  const rawPackCollisions = useAppSelector((state) => state.app.packCollisions);
   const mods = useAppSelector((state) => state.app.currentPreset.mods);
   const packCollisionsCheckProgress = useAppSelector((state) => state.app.packCollisionsCheckProgress);
   const sortedMods = sortByNameAndLoadOrder(mods);
@@ -49,6 +51,16 @@ const CompatScreen = memo(() => {
   const [isSpinnerClosed, setIsSpinnerClosed] = React.useState(true);
   const [useEnabledModsOnly, setUseEnabledModsOnly] = React.useState(true);
   const [selectedModFilter, setSelectedModFilter] = React.useState("");
+  // Phase 3b: severity filter. "All" (default) is a zero-copy passthrough, so
+  // the panel behaves identically until the user picks a tier. The filter is
+  // applied upstream of every grouping reducer below so per-tab counts, the
+  // mod-filter dropdown, and the detail panes all reflect the selection for
+  // free.
+  const [selectedSeverity, setSelectedSeverity] = React.useState<SeverityFilter>("All");
+  const packCollisions = React.useMemo(
+    () => applySeverityFilter(rawPackCollisions, selectedSeverity),
+    [rawPackCollisions, selectedSeverity]
+  );
   const wasCompatOpenRef = React.useRef(false);
 
   useEffect(() => {
@@ -402,6 +414,43 @@ const CompatScreen = memo(() => {
         >
           <Modal.Header>{localized.modCompatibility}</Modal.Header>
           <Modal.Body>
+            {/*
+              Phase 3b: severity filter pills. Counts read from the UNFILTERED
+              rawPackCollisions.severityHistogram so each pill always shows the
+              total available at that tier, not the current view's subset.
+              Clicking a pill narrows every tab's findings via the memoised
+              `packCollisions` above. "All" is the default and a zero-copy
+              passthrough — behaviour matches pre-Phase-3b until a user picks.
+            */}
+            <div className="flex flex-wrap items-center gap-2 mb-4 text-sm">
+              <span className="text-gray-500 dark:text-gray-400 mr-1">Severity:</span>
+              {(["All", ...SEVERITY_ORDER] as SeverityFilter[]).map((tier) => {
+                const isActive = selectedSeverity === tier;
+                const hist = rawPackCollisions.severityHistogram;
+                const count =
+                  tier === "All"
+                    ? hist
+                      ? hist.Critical + hist.High + hist.Medium + hist.Low + hist.Info
+                      : 0
+                    : hist
+                    ? hist[tier as Severity]
+                    : 0;
+                return (
+                  <button
+                    key={tier}
+                    type="button"
+                    onClick={() => setSelectedSeverity(tier)}
+                    className={`px-3 py-1 rounded-full border transition-colors ${
+                      isActive
+                        ? "bg-blue-600 border-blue-600 text-white"
+                        : "bg-transparent border-gray-400 text-gray-700 dark:text-gray-300 dark:border-gray-600 hover:border-blue-400"
+                    }`}
+                  >
+                    {tier} ({count})
+                  </button>
+                );
+              })}
+            </div>
             <Tabs.Group style="underline">
               <Tabs.Item active={true} title={`${localized.files} (${numPackFileCollisions})`}>
                 <div className="leading-relaxed dark:text-gray-300 relative">
