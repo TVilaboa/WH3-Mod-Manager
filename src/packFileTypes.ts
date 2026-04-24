@@ -166,6 +166,38 @@ export interface PackCollisions {
    * conflicts. Additive — older callers can ignore it.
    */
   suppressedVanillaCoexistence?: SuppressedVanillaCoexistenceFindings;
+  /**
+   * Optional sidecar: aggregate counts per severity tier, computed by the
+   * severity ranker (PLAN §4.5). Additive — older callers can ignore it.
+   */
+  severityHistogram?: SeverityHistogram;
+  /**
+   * Optional sidecar: per-detector map of `findingKey → severity`, where
+   * finding keys are the stable strings produced by the severity ranker's
+   * key builders. Callers use this to filter/sort findings in the UI
+   * without mutating the original detector output. Additive.
+   */
+  severityAnnotations?: SeverityAnnotations;
+}
+
+export type Severity = "Critical" | "High" | "Medium" | "Low" | "Info";
+
+export interface SeverityHistogram {
+  Critical: number;
+  High: number;
+  Medium: number;
+  Low: number;
+  Info: number;
+}
+
+export interface SeverityAnnotations {
+  packFileCollisions: Record<string, Severity>;
+  packTableCollisions: Record<string, Severity>;
+  missingTableReferences: Record<string, Severity>;
+  uniqueIdsCollisions: Record<string, Severity>;
+  scriptListenerCollisions: Record<string, Severity>;
+  packFileAnalysisErrors: Record<string, Severity>;
+  missingFileRefs: Record<string, Severity>;
 }
 
 export type SCHEMA_FIELD_TYPE =

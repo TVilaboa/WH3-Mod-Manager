@@ -16,6 +16,7 @@ import { findPackFileCollisions } from "./packFileCollisions";
 import { findPackTableCollisions } from "./packTableCollisions";
 import { partitionIntraModFindings } from "./intraModSuppression";
 import { partitionVanillaCoexistence } from "./vanillaCoexistenceSuppression";
+import { rankPackCollisions } from "./severityRanker";
 
 export async function getCompatDataWithWorker(packsData: Pack[]): Promise<PackCollisions> {
   return await new Promise<PackCollisions>((resolve, reject) => {
@@ -68,7 +69,20 @@ export function getCompatData(
   };
 
   const withoutIntraMod = partitionIntraModFindings(rawCollisions, packsData);
-  return partitionVanillaCoexistence(withoutIntraMod, appData.allVanillaPackNames);
+  const afterSuppression = partitionVanillaCoexistence(
+    withoutIntraMod,
+    appData.allVanillaPackNames
+  );
+
+  // Severity ranking runs AFTER both suppression passes so the histogram
+  // reflects what the user actually sees (PLAN §4.5). Pure, deterministic,
+  // and fully additive — the returned object keeps every existing field.
+  const { histogram, annotations } = rankPackCollisions(afterSuppression);
+  return {
+    ...afterSuppression,
+    severityHistogram: histogram,
+    severityAnnotations: annotations,
+  };
 }
 
 export const emptyAllCompatDataCollections = () => {
