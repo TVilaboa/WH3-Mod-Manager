@@ -13,6 +13,7 @@ import {
 import { emptyPackToTablesWithUniqueIds, processPackToTablesWithUniqueIds } from "./uniqueDBTableIndices";
 import { findPackFileCollisions } from "./packFileCollisions";
 import { findPackTableCollisions } from "./packTableCollisions";
+import { partitionIntraModFindings } from "./intraModSuppression";
 
 export async function getCompatDataWithWorker(packsData: Pack[]): Promise<PackCollisions> {
   return await new Promise<PackCollisions>((resolve, reject) => {
@@ -54,7 +55,7 @@ export function getCompatData(
   //   )
   // );
 
-  return {
+  const rawCollisions: PackCollisions = {
     packFileCollisions: findPackFileCollisions(packsData, onPackChecked),
     packTableCollisions: findPackTableCollisions(packsData, onPackChecked),
     missingTableReferences: missingRefs,
@@ -63,6 +64,8 @@ export function getCompatData(
     packFileAnalysisErrors,
     missingFileRefs,
   };
+
+  return partitionIntraModFindings(rawCollisions, packsData);
 }
 
 export const emptyAllCompatDataCollections = () => {

@@ -135,6 +135,12 @@ export interface ScriptListener {
   position: number;
 }
 
+export interface SuppressedIntraModFindings {
+  scriptListenerCollisions: Record<PackName, ScriptListenerCollision[]>;
+  uniqueIdsCollisions: Record<PackName, UniqueIdsCollision[]>;
+  missingFileRefs: Record<PackName, Record<DBFileName, FileToFileReference[]>>;
+}
+
 export interface PackCollisions {
   packFileCollisions: PackFileCollision[];
   packTableCollisions: PackTableCollision[];
@@ -143,6 +149,12 @@ export interface PackCollisions {
   scriptListenerCollisions: Record<PackName, ScriptListenerCollision[]>;
   packFileAnalysisErrors: Record<string, Record<DBFileName, FileAnalysisError[]>>;
   missingFileRefs: Record<PackName, Record<DBFileName, FileToFileReference[]>>;
+  /**
+   * Optional sidecar: findings partitioned out of the main buckets because they're
+   * self-contained within a single pack (noise for mod-vs-mod conflict review).
+   * Additive — older callers can ignore it.
+   */
+  suppressedIntraMod?: SuppressedIntraModFindings;
 }
 
 export type SCHEMA_FIELD_TYPE =
