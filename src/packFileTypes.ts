@@ -141,6 +141,11 @@ export interface SuppressedIntraModFindings {
   missingFileRefs: Record<PackName, Record<DBFileName, FileToFileReference[]>>;
 }
 
+export interface SuppressedVanillaCoexistenceFindings {
+  uniqueIdsCollisions: Record<PackName, UniqueIdsCollision[]>;
+  scriptListenerCollisions: Record<PackName, ScriptListenerCollision[]>;
+}
+
 export interface PackCollisions {
   packFileCollisions: PackFileCollision[];
   packTableCollisions: PackTableCollision[];
@@ -155,6 +160,12 @@ export interface PackCollisions {
    * Additive — older callers can ignore it.
    */
   suppressedIntraMod?: SuppressedIntraModFindings;
+  /**
+   * Optional sidecar: findings where one side is a vanilla / CA DLC pack. These
+   * are mod-overrides-vanilla coexistence (last-loaded wins), not mod↔mod
+   * conflicts. Additive — older callers can ignore it.
+   */
+  suppressedVanillaCoexistence?: SuppressedVanillaCoexistenceFindings;
 }
 
 export type SCHEMA_FIELD_TYPE =

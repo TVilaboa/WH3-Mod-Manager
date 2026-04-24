@@ -1,6 +1,7 @@
 import * as path from "path";
 import { Worker } from "worker_threads";
 import * as schema from "../../schema/schema_wh3.json";
+import appData from "../appData";
 import { PackCollisions, Pack } from "../packFileTypes";
 
 import { emptyPackFileToFileReferences, findMissingFileReferences } from "./fileToFileReferences";
@@ -14,6 +15,7 @@ import { emptyPackToTablesWithUniqueIds, processPackToTablesWithUniqueIds } from
 import { findPackFileCollisions } from "./packFileCollisions";
 import { findPackTableCollisions } from "./packTableCollisions";
 import { partitionIntraModFindings } from "./intraModSuppression";
+import { partitionVanillaCoexistence } from "./vanillaCoexistenceSuppression";
 
 export async function getCompatDataWithWorker(packsData: Pack[]): Promise<PackCollisions> {
   return await new Promise<PackCollisions>((resolve, reject) => {
@@ -65,7 +67,8 @@ export function getCompatData(
     missingFileRefs,
   };
 
-  return partitionIntraModFindings(rawCollisions, packsData);
+  const withoutIntraMod = partitionIntraModFindings(rawCollisions, packsData);
+  return partitionVanillaCoexistence(withoutIntraMod, appData.allVanillaPackNames);
 }
 
 export const emptyAllCompatDataCollections = () => {
