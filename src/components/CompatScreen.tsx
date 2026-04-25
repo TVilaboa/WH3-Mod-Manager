@@ -61,6 +61,13 @@ const CompatScreen = memo(() => {
     () => applySeverityFilter(rawPackCollisions, selectedSeverity),
     [rawPackCollisions, selectedSeverity]
   );
+  // Phase 3c: gate the panel UI on whether the worker has produced ranked
+  // results yet. The Phase 3a wire-in always populates `severityHistogram`
+  // when getCompatData returns, so its presence is the simplest "data
+  // ready" signal. On panel close the dispatch resets to the empty
+  // PackCollisions (no histogram), so reopening lands here in the loading
+  // state until the next worker run completes.
+  const hasFinishedAnalysis = !!rawPackCollisions.severityHistogram;
   const wasCompatOpenRef = React.useRef(false);
 
   useEffect(() => {
@@ -414,6 +421,45 @@ const CompatScreen = memo(() => {
         >
           <Modal.Header>{localized.modCompatibility}</Modal.Header>
           <Modal.Body>
+            {!hasFinishedAnalysis ? (
+              // Phase 3c: inline loading view while the worker is reading and
+              // comparing packs. Replaces the misleading "All (0)" zero state
+              // the user used to see. Reuses the same `progressPercent` /
+              // `packCollisionsCheckProgress` data that drives the legacy
+              // spinner Modal so both stay in sync.
+              <div className="flex flex-col items-center justify-center py-16 min-h-[400px]">
+                <Spinner color="purple" size="xl" />
+                <p className="mt-6 text-lg text-gray-300">
+                  {localized.readingAndComparingPacks ?? "Analyzing mod packs…"}
+                </p>
+                <p className="mt-2 text-sm text-gray-400">
+                  {localized.waitForReadingAndComparingPacks ??
+                    "This can take a while for large mod lists."}
+                </p>
+                {packCollisionsCheckProgress.maxIndex > 0 && (
+                  <>
+                    <div className="w-3/4 h-3 bg-gray-700 rounded-full mt-6">
+                      <div
+                        className="h-3 bg-blue-600 rounded-full transition-all duration-300"
+                        style={{ width: `${progressPercent}%` }}
+                      />
+                    </div>
+                    <p className="mt-2 text-xs text-gray-500">
+                      {packCollisionsCheckProgress.currentIndex} /{" "}
+                      {packCollisionsCheckProgress.maxIndex}
+                    </p>
+                  </>
+                )}
+                {packCollisionsCheckProgress.firstPackName != "" && (
+                  <p className="mt-3 text-xs text-gray-500">
+                    {packCollisionsCheckProgress.secondPackName != ""
+                      ? `${packCollisionsCheckProgress.firstPackName} ↔ ${packCollisionsCheckProgress.secondPackName}`
+                      : packCollisionsCheckProgress.firstPackName}
+                  </p>
+                )}
+              </div>
+            ) : (
+              <>
             {/*
               Phase 3b: severity filter pills. Counts read from the UNFILTERED
               rawPackCollisions.severityHistogram so each pill always shows the
@@ -1547,6 +1593,9 @@ const CompatScreen = memo(() => {
                 </div>
               </Tabs.Item>
             </Tabs.Group>
+              </>
+            )}
+            {/* end Phase 3c loading-vs-ready conditional */}
           </Modal.Body>
         </Modal>
       )}
