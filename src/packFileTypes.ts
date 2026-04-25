@@ -68,6 +68,49 @@ export interface PackTableCollision extends PackFileCollision {
   value: string;
 }
 
+/**
+ * A column-level disagreement: two packs both touch the same row (matched by
+ * primary key) but differ on a non-key column.
+ *
+ * v1 (Phase 4a) carries only A↔B values; the optional baseline fields are
+ * populated by Phase 4c once the vanilla baseline v2 (column values, not just
+ * presence) is wired in. `classification` lets the severity ranker upgrade or
+ * downgrade these findings without re-walking the row data.
+ */
+export interface CellConflict {
+  firstPackName: string;
+  secondPackName: string;
+  /** Bare table name, e.g. "units_tables". */
+  tableName: string;
+  /** Full DB packed-file path on the first pack, e.g. "db\\units_tables\\data__". */
+  fileName: string;
+  /** Full DB packed-file path on the second pack. */
+  secondFileName: string;
+  /** Name of the field that identifies the row. */
+  primaryKeyField: string;
+  /** Stringified PK value (the same shape resolveKeyValue produces). */
+  primaryKeyValue: string;
+  /** Name of the non-key column whose value differs. */
+  columnName: string;
+  /** Stringified value from firstPack. */
+  firstValue: string;
+  /** Stringified value from secondPack. */
+  secondValue: string;
+  /** Stringified vanilla baseline value, when known. Phase 4c onward. */
+  vanillaValue?: string;
+  /**
+   * - "no-baseline":                    no vanilla value to compare against (Phase 4a default)
+   * - "both-diverge":                   both packs differ from vanilla and from each other
+   * - "one-keeps-vanilla":              one pack equals vanilla, the other diverges
+   * - "both-equal-vanilla-but-redundant": both packs match vanilla — overwrite is a no-op
+   */
+  classification?:
+    | "no-baseline"
+    | "both-diverge"
+    | "one-keeps-vanilla"
+    | "both-equal-vanilla-but-redundant";
+}
+
 // e.g. unit_ability_superseded_abilities_set_elements_tables
 export type DBFileName = string;
 export type DBFieldName = string;
@@ -178,6 +221,12 @@ export interface PackCollisions {
    * without mutating the original detector output. Additive.
    */
   severityAnnotations?: SeverityAnnotations;
+  /**
+   * Optional sidecar: column-level diffs between two packs that overwrite
+   * the same row. Populated by the column-level diff detector
+   * (Phase 4). Additive — older callers can ignore it.
+   */
+  packCellConflicts?: CellConflict[];
 }
 
 export type Severity = "Critical" | "High" | "Medium" | "Low" | "Info";
@@ -198,6 +247,7 @@ export interface SeverityAnnotations {
   scriptListenerCollisions: Record<string, Severity>;
   packFileAnalysisErrors: Record<string, Severity>;
   missingFileRefs: Record<string, Severity>;
+  packCellConflicts?: Record<string, Severity>;
 }
 
 export type SCHEMA_FIELD_TYPE =

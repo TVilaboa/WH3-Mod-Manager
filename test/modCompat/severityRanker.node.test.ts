@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import {
   applySeverityFilter,
+  cellConflictKey,
   emptyAnnotations,
   emptyHistogram,
   fileAnalysisErrorKey,
@@ -12,6 +13,7 @@ import {
   rankPackCollisions,
   scriptListenerCollisionKey,
   SEVERITY_ORDER,
+  severityForCellConflict,
   severityForFileAnalysisError,
   severityForMissingFileRef,
   severityForMissingTableReference,
@@ -22,6 +24,7 @@ import {
   uniqueIdsCollisionKey,
 } from "../../src/modCompat/severityRanker";
 import {
+  CellConflict,
   DBRefOrigin,
   FileAnalysisError,
   FileToFileReference,
@@ -97,7 +100,23 @@ describe("empty factories", () => {
     expect(a.scriptListenerCollisions).toEqual({});
     expect(a.packFileAnalysisErrors).toEqual({});
     expect(a.missingFileRefs).toEqual({});
+    expect(a.packCellConflicts).toEqual({});
   });
+});
+
+const makeCellConflict = (overrides: Partial<CellConflict> = {}): CellConflict => ({
+  firstPackName: "mod_a.pack",
+  secondPackName: "mod_b.pack",
+  tableName: "units_tables",
+  fileName: "db\\units_tables\\data__",
+  secondFileName: "db\\units_tables\\data__",
+  primaryKeyField: "key",
+  primaryKeyValue: "wh3_unit_foo",
+  columnName: "hit_points",
+  firstValue: "100",
+  secondValue: "200",
+  classification: "no-baseline",
+  ...overrides,
 });
 
 // ---------------------------------------------------------------------------
@@ -675,5 +694,179 @@ describe("applySeverityFilter", () => {
     };
     const out = applySeverityFilter(withAnnotations, "Critical");
     expect(Object.keys(out.packFileAnalysisErrors)).toEqual(["mod_a.pack"]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// CellConflict — Phase 4a
+// ---------------------------------------------------------------------------
+
+describe("severityForCellConflict", () => {
+  it("no-baseline → Medium (Phase 4a default)", () => {
+    expect(severityForCellConflict(makeCellConflict({ classification: "no-baseline" }))).toBe(
+      "Medium"
+    );
+  });
+
+  it("undefined classification → Medium (defensive default)", () => {
+    expect(severityForCellConflict(makeCellConflict({ classification: undefined }))).toBe(
+      "Medium"
+    );
+  });
+
+  it("both-equal-vanilla-but-redundant → Info", () => {
+    expect(
+      severityForCellConflict(
+        makeCellConflict({ classification: "both-equal-vanilla-but-redundant" })
+      )
+    ).toBe("Info");
+  });
+
+  it("one-keeps-vanilla → High", () => {
+    expect(severityForCellConflict(makeCellConflict({ classification: "one-keeps-vanilla" }))).toBe(
+      "High"
+    );
+  });
+
+  it("both-diverge → High", () => {
+    expect(severityForCellConflict(makeCellConflict({ classification: "both-diverge" }))).toBe(
+      "High"
+    );
+  });
+});
+
+describe("cellConflictKey", () => {
+  it("encodes the canonical pack pair, files, PK value, and column", () => {
+    const c = makeCellConflict();
+    expect(cellConflictKey(c)).toBe(
+      "mod_a.pack|mod_b.pack|db\\units_tables\\data__|db\\units_tables\\data__|wh3_unit_foo|hit_points"
+    );
+  });
+
+  it("differs when only the column name changes", () => {
+    expect(cellConflictKey(makeCellConflict({ columnName: "armour" }))).not.toBe(
+      cellConflictKey(makeCellConflict({ columnName: "hit_points" }))
+    );
+  });
+});
+
+describe("rankPackCollisions — packCellConflicts", () => {
+  it("tallies cell conflicts and writes annotations", () => {
+    const input: PackCollisions = {
+      ...emptyCollisions(),
+      packCellConflicts: [
+        makeCellConflict({ columnName: "hit_points" }),
+        makeCellConflict({ columnName: "armour", classification: "one-keeps-vanilla" }),
+        makeCellConflict({
+          columnName: "morale",
+          classification: "both-equal-vanilla-but-redundant",
+        }),
+      ],
+    };
+    const { histogram, annotations } = rankPackCollisions(input);
+    expect(histogram).toEqual({ Critical: 0, High: 1, Medium: 1, Low: 0, Info: 1 });
+    expect(annotations.packCellConflicts).toBeDefined();
+    expect(Object.keys(annotations.packCellConflicts ?? {})).toHaveLength(3);
+  });
+
+  it("dedupes cell conflicts by (pair, files, PK, column)", () => {
+    const c = makeCellConflict({ columnName: "hit_points" });
+    const input: PackCollisions = {
+      ...emptyCollisions(),
+      packCellConflicts: [c, { ...c }],
+    };
+    const { histogram, annotations } = rankPackCollisions(input);
+    expect(histogram.Medium).toBe(1);
+    expect(Object.keys(annotations.packCellConflicts ?? {})).toHaveLength(1);
+  });
+
+  it("absent packCellConflicts → no annotation bucket mutation beyond default", () => {
+    const { annotations } = rankPackCollisions(emptyCollisions());
+    expect(annotations.packCellConflicts).toEqual({});
+  });
+});
+
+describe("applySeverityFilter — packCellConflicts", () => {
+  const buildRanked = (cells: CellConflict[]): PackCollisions => {
+    const input: PackCollisions = { ...emptyCollisions(), packCellConflicts: cells };
+    const { histogram, annotations } = rankPackCollisions(input);
+    return { ...input, severityHistogram: histogram, severityAnnotations: annotations };
+  };
+
+  it("All passes packCellConflicts through unchanged (zero-copy on whole input)", () => {
+    const ranked = buildRanked([
+      makeCellConflict({ columnName: "hit_points" }),
+      makeCellConflict({ columnName: "armour", classification: "one-keeps-vanilla" }),
+    ]);
+    expect(applySeverityFilter(ranked, "All")).toBe(ranked);
+  });
+
+  it("missing annotations → input passed through (back-compat)", () => {
+    const input: PackCollisions = {
+      ...emptyCollisions(),
+      packCellConflicts: [makeCellConflict()],
+    };
+    expect(applySeverityFilter(input, "Medium")).toBe(input);
+  });
+
+  it("Medium filter keeps no-baseline cells, drops Info/High", () => {
+    const ranked = buildRanked([
+      makeCellConflict({ columnName: "hit_points", classification: "no-baseline" }),
+      makeCellConflict({ columnName: "armour", classification: "one-keeps-vanilla" }),
+      makeCellConflict({
+        columnName: "morale",
+        classification: "both-equal-vanilla-but-redundant",
+      }),
+    ]);
+    const out = applySeverityFilter(ranked, "Medium");
+    expect(out.packCellConflicts).toHaveLength(1);
+    expect(out.packCellConflicts?.[0].columnName).toBe("hit_points");
+  });
+
+  it("High filter keeps both High classifications", () => {
+    const ranked = buildRanked([
+      makeCellConflict({ columnName: "armour", classification: "one-keeps-vanilla" }),
+      makeCellConflict({ columnName: "speed", classification: "both-diverge" }),
+      makeCellConflict({ columnName: "hit_points", classification: "no-baseline" }),
+    ]);
+    const out = applySeverityFilter(ranked, "High");
+    expect(out.packCellConflicts).toHaveLength(2);
+    expect(out.packCellConflicts?.map((c) => c.columnName).sort()).toEqual(["armour", "speed"]);
+  });
+
+  it("Info filter keeps redundant overwrites", () => {
+    const ranked = buildRanked([
+      makeCellConflict({
+        columnName: "morale",
+        classification: "both-equal-vanilla-but-redundant",
+      }),
+      makeCellConflict({ columnName: "hit_points", classification: "no-baseline" }),
+    ]);
+    const out = applySeverityFilter(ranked, "Info");
+    expect(out.packCellConflicts).toHaveLength(1);
+    expect(out.packCellConflicts?.[0].columnName).toBe("morale");
+  });
+
+  it("does not mutate the input list", () => {
+    const cells = [
+      makeCellConflict({ columnName: "hit_points", classification: "no-baseline" }),
+      makeCellConflict({ columnName: "armour", classification: "one-keeps-vanilla" }),
+    ];
+    const ranked = buildRanked(cells);
+    const before = ranked.packCellConflicts!.slice();
+    applySeverityFilter(ranked, "High");
+    expect(ranked.packCellConflicts).toEqual(before);
+  });
+
+  it("undefined packCellConflicts stays undefined after filtering", () => {
+    const input: PackCollisions = { ...emptyCollisions() };
+    const { histogram, annotations } = rankPackCollisions(input);
+    const ranked: PackCollisions = {
+      ...input,
+      severityHistogram: histogram,
+      severityAnnotations: annotations,
+    };
+    const out = applySeverityFilter(ranked, "Medium");
+    expect(out.packCellConflicts).toBeUndefined();
   });
 });

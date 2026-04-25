@@ -1,4 +1,5 @@
 import {
+  CellConflict,
   DBFileName,
   DBRefOrigin,
   FileAnalysisError,
@@ -38,6 +39,7 @@ export const emptyAnnotations = (): SeverityAnnotations => ({
   scriptListenerCollisions: {},
   packFileAnalysisErrors: {},
   missingFileRefs: {},
+  packCellConflicts: {},
 });
 
 // ---------------------------------------------------------------------------
@@ -71,6 +73,9 @@ export const missingFileRefKey = (
   originFile: DBFileName,
   ref: FileToFileReference
 ): string => `${packName}|${originFile}|${ref.packFileName}|${ref.reference}`;
+
+export const cellConflictKey = (c: CellConflict): string =>
+  `${c.firstPackName}|${c.secondPackName}|${c.fileName}|${c.secondFileName}|${c.primaryKeyValue}|${c.columnName}`;
 
 // ---------------------------------------------------------------------------
 // Per-detector severity rules. v1 is pessimistic-Medium wherever we lack the
@@ -132,6 +137,33 @@ export const severityForScriptListenerCollision = (_c: ScriptListenerCollision):
  */
 export const severityForPackFileCollision = (c: PackFileCollision): Severity =>
   c.areSameSize ? "Info" : "Medium";
+
+/**
+ * packCellConflicts — two packs disagree on the value of the same non-key
+ * column on the same row. Without a vanilla baseline we can't tell whether
+ * one pack is merely restoring vanilla behaviour while the other diverges
+ * (last-loaded wins, possibly fine) or whether both packs are intentionally
+ * editing (a real fight). Phase 4a parks every cell conflict at Medium.
+ *
+ * Phase 4c will widen this to read `c.classification`:
+ *  - "both-equal-vanilla-but-redundant" → Info
+ *  - "one-keeps-vanilla"                → High
+ *  - "both-diverge"                     → High
+ *  - "no-baseline"                      → Medium (current default)
+ */
+export const severityForCellConflict = (c: CellConflict): Severity => {
+  switch (c.classification) {
+    case "both-equal-vanilla-but-redundant":
+      return "Info";
+    case "one-keeps-vanilla":
+      return "High";
+    case "both-diverge":
+      return "High";
+    case "no-baseline":
+    default:
+      return "Medium";
+  }
+};
 
 // ---------------------------------------------------------------------------
 // Ranker — pure. Builds the full annotation map + the aggregate histogram
@@ -233,6 +265,20 @@ export function rankPackCollisions(packCollisions: PackCollisions): RankResult {
     }
   }
 
+  // packCellConflicts — flat list. Each entry is one (pkValue, columnName)
+  // pair; the column-level diff detector emits canonical-direction findings
+  // only, so no two-sided dedup is needed.
+  if (packCollisions.packCellConflicts) {
+    annotations.packCellConflicts = annotations.packCellConflicts ?? {};
+    for (const cell of packCollisions.packCellConflicts) {
+      const key = cellConflictKey(cell);
+      if (key in annotations.packCellConflicts) continue;
+      const s = severityForCellConflict(cell);
+      annotations.packCellConflicts[key] = s;
+      tally(s);
+    }
+  }
+
   return { histogram, annotations };
 }
 
@@ -262,6 +308,12 @@ export function applySeverityFilter(
   const packTableCollisions = packCollisions.packTableCollisions.filter((c) =>
     keep(ann.packTableCollisions[packTableCollisionKey(c)])
   );
+  // packCellConflicts is optional on PackCollisions; missing → undefined,
+  // empty array stays empty.
+  const cellAnn = ann.packCellConflicts ?? {};
+  const packCellConflicts = packCollisions.packCellConflicts
+    ? packCollisions.packCellConflicts.filter((c) => keep(cellAnn[cellConflictKey(c)]))
+    : packCollisions.packCellConflicts;
 
   // Flat Record<PackName, T[]>: rebuild with filtered arrays, drop empties
   // so the UI's count reducers don't see vestigial buckets.
@@ -322,6 +374,7 @@ export function applySeverityFilter(
     scriptListenerCollisions,
     packFileAnalysisErrors,
     missingFileRefs,
+    packCellConflicts,
     // Histogram/annotations carry through unchanged so the UI can still
     // render the unfiltered counts alongside the filtered view.
   };
