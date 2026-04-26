@@ -13,6 +13,7 @@ import {
   PackedFile,
   SchemaField,
 } from "../packFileTypes";
+import { VanillaBaseline, lookupVanillaCellValue } from "./vanillaBaseline";
 
 /**
  * Phase 4a column-level diff detector.
@@ -180,6 +181,66 @@ export function findColumnLevelDiffs(
 
 function findPackedFile(pack: Pack, fileName: string): PackedFile | undefined {
   return pack.packedFiles.find((pf) => pf.name === fileName);
+}
+
+/**
+ * Phase 4c — vanilla-aware classifier.
+ *
+ * Walks Phase 4a's structural cell conflicts, looks up the vanilla value
+ * for each (table, pk, column) triple in the baseline, and assigns the
+ * appropriate classification:
+ *
+ *   - vanilla absent          → "no-baseline"  (Medium per ranker)
+ *   - first === vanilla       → "one-keeps-vanilla"  (High)
+ *     (second is the divergent overwrite; first is restoring/preserving
+ *      vanilla. Last-loaded wins, so what the user actually plays is
+ *      the divergent value, but flagging this lets them see that one
+ *      side intended a no-op.)
+ *   - second === vanilla      → "one-keeps-vanilla"  (High)
+ *     (mirror of above; first diverges.)
+ *   - both differ from vanilla → "both-diverge"  (High)
+ *     (a real fight — both packs intentionally edit, the engine just
+ *      picks one based on load order.)
+ *
+ * Note: "both-equal-vanilla-but-redundant" is a *row-level* concept —
+ * at the cell level, equal-to-each-other cells were never emitted as
+ * conflicts in the first place (the column-diff detector skips matching
+ * values). It exists in the type for a hypothetical future row-level
+ * classifier; this function never produces it.
+ *
+ * Pure: returns a new array, never mutates inputs.
+ */
+export function classifyCellConflicts(
+  cellConflicts: CellConflict[],
+  baseline: VanillaBaseline
+): CellConflict[] {
+  return cellConflicts.map((c) => {
+    const vanillaValue = lookupVanillaCellValue(
+      baseline,
+      c.tableName,
+      c.primaryKeyValue,
+      c.columnName
+    );
+
+    if (vanillaValue === undefined) {
+      // A stale vanillaValue from a previous (richer) run must not
+      // leak through if the current baseline lost the row. Strip the
+      // field so the resulting CellConflict honestly reports "we
+      // don't know what vanilla looks like here".
+      const { vanillaValue: _stale, ...rest } = c;
+      void _stale;
+      return { ...rest, classification: "no-baseline" as const };
+    }
+
+    let classification: NonNullable<CellConflict["classification"]>;
+    if (c.firstValue === vanillaValue || c.secondValue === vanillaValue) {
+      classification = "one-keeps-vanilla";
+    } else {
+      classification = "both-diverge";
+    }
+
+    return { ...c, vanillaValue, classification };
+  });
 }
 
 function indexByPrimaryKey(

@@ -1,5 +1,15 @@
 import { describe, expect, it, vi } from "vitest";
 
+// `vanillaBaseline.ts` imports @mongodb-js/zstd (native), and the
+// classifier under test imports vanillaBaseline transitively for the
+// `lookupVanillaCellValue` helper. The Linux sandbox has no native
+// binary; identity-passthrough is enough for our purposes here since
+// we don't exercise the cache I/O path.
+vi.mock("@mongodb-js/zstd", () => ({
+  compress: vi.fn(async (buf: Buffer) => buf),
+  decompress: vi.fn(async (buf: Buffer) => buf),
+}));
+
 // Mock the parser helpers so synthetic Packs don't need real binary data.
 // `chunkSchemaIntoRows` / `resolveKeyValue` are wired to read pre-baked
 // `__rows` / `__value` fields the test fixtures attach.
@@ -25,7 +35,11 @@ vi.mock("../../src/packFileSerializer", () => ({
   }),
 }));
 
-import { findColumnLevelDiffs } from "../../src/modCompat/columnLevelDiff";
+import {
+  classifyCellConflicts,
+  findColumnLevelDiffs,
+} from "../../src/modCompat/columnLevelDiff";
+import { VanillaBaseline } from "../../src/modCompat/vanillaBaseline";
 import {
   CellConflict,
   DBField,
@@ -357,5 +371,143 @@ describe("findColumnLevelDiffs", () => {
     expect(out).toHaveLength(2);
     expect(out.map((c) => c.primaryKeyValue).sort()).toEqual(["wh3_unit_bar", "wh3_unit_foo"]);
     expect(out.every((c) => c.columnName === "armour")).toBe(true);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Phase 4c — vanilla-aware classifier
+// ---------------------------------------------------------------------------
+
+const makeBaseline = (
+  vanillaCellValues: Record<string, Record<string, Record<string, string>>>
+): VanillaBaseline => ({
+  knownTableKeys: new Map(),
+  vanillaCellValues,
+});
+
+const makeCellConflict = (overrides: Partial<CellConflict> = {}): CellConflict => ({
+  firstPackName: "mod_a.pack",
+  secondPackName: "mod_b.pack",
+  tableName: "units_tables",
+  fileName: "db\\units_tables\\data__",
+  secondFileName: "db\\units_tables\\data__",
+  primaryKeyField: "key",
+  primaryKeyValue: "wh3_unit_foo",
+  columnName: "hit_points",
+  firstValue: "100",
+  secondValue: "200",
+  classification: "no-baseline",
+  ...overrides,
+});
+
+describe("classifyCellConflicts", () => {
+  it("returns [] for an empty input", () => {
+    expect(classifyCellConflicts([], makeBaseline({}))).toEqual([]);
+  });
+
+  it("leaves classification as no-baseline when the baseline lacks the table", () => {
+    const cells = [makeCellConflict({ firstValue: "100", secondValue: "200" })];
+    const out = classifyCellConflicts(cells, makeBaseline({}));
+    expect(out).toHaveLength(1);
+    expect(out[0].classification).toBe("no-baseline");
+    expect(out[0].vanillaValue).toBeUndefined();
+  });
+
+  it("leaves classification as no-baseline when the baseline lacks the row", () => {
+    const cells = [makeCellConflict({ firstValue: "100", secondValue: "200" })];
+    const out = classifyCellConflicts(
+      cells,
+      makeBaseline({ units_tables: { other_unit: { hit_points: "50" } } })
+    );
+    expect(out[0].classification).toBe("no-baseline");
+    expect(out[0].vanillaValue).toBeUndefined();
+  });
+
+  it("leaves classification as no-baseline when the baseline lacks the column", () => {
+    const cells = [makeCellConflict({ firstValue: "100", secondValue: "200" })];
+    const out = classifyCellConflicts(
+      cells,
+      makeBaseline({ units_tables: { wh3_unit_foo: { armour: "30" } } })
+    );
+    expect(out[0].classification).toBe("no-baseline");
+    expect(out[0].vanillaValue).toBeUndefined();
+  });
+
+  it("classifies first-equals-vanilla as one-keeps-vanilla", () => {
+    const cells = [makeCellConflict({ firstValue: "100", secondValue: "200" })];
+    const out = classifyCellConflicts(
+      cells,
+      makeBaseline({ units_tables: { wh3_unit_foo: { hit_points: "100" } } })
+    );
+    expect(out[0].classification).toBe("one-keeps-vanilla");
+    expect(out[0].vanillaValue).toBe("100");
+  });
+
+  it("classifies second-equals-vanilla as one-keeps-vanilla (mirror)", () => {
+    const cells = [makeCellConflict({ firstValue: "100", secondValue: "200" })];
+    const out = classifyCellConflicts(
+      cells,
+      makeBaseline({ units_tables: { wh3_unit_foo: { hit_points: "200" } } })
+    );
+    expect(out[0].classification).toBe("one-keeps-vanilla");
+    expect(out[0].vanillaValue).toBe("200");
+  });
+
+  it("classifies neither-equals-vanilla as both-diverge", () => {
+    const cells = [makeCellConflict({ firstValue: "100", secondValue: "200" })];
+    const out = classifyCellConflicts(
+      cells,
+      makeBaseline({ units_tables: { wh3_unit_foo: { hit_points: "75" } } })
+    );
+    expect(out[0].classification).toBe("both-diverge");
+    expect(out[0].vanillaValue).toBe("75");
+  });
+
+  it("processes multiple conflicts independently", () => {
+    const cells = [
+      makeCellConflict({ columnName: "hit_points", firstValue: "100", secondValue: "200" }),
+      makeCellConflict({ columnName: "armour", firstValue: "30", secondValue: "60" }),
+      makeCellConflict({ columnName: "morale", firstValue: "10", secondValue: "20" }),
+    ];
+    const out = classifyCellConflicts(
+      cells,
+      makeBaseline({
+        units_tables: {
+          wh3_unit_foo: {
+            hit_points: "100", // first matches → one-keeps-vanilla
+            armour: "60", // second matches → one-keeps-vanilla
+            // morale missing → no-baseline
+          },
+        },
+      })
+    );
+    expect(out.map((c) => [c.columnName, c.classification])).toEqual([
+      ["hit_points", "one-keeps-vanilla"],
+      ["armour", "one-keeps-vanilla"],
+      ["morale", "no-baseline"],
+    ]);
+  });
+
+  it("does not mutate the input array", () => {
+    const cells = [makeCellConflict({ classification: "no-baseline" })];
+    const before = cells.map((c) => ({ ...c }));
+    classifyCellConflicts(
+      cells,
+      makeBaseline({ units_tables: { wh3_unit_foo: { hit_points: "100" } } })
+    );
+    expect(cells).toEqual(before);
+  });
+
+  it("resets a stale classification to no-baseline when the baseline shrank", () => {
+    // Hypothetical: a previous run's payload had vanillaValue but the
+    // current baseline doesn't carry that table any more (e.g. because
+    // a CA patch removed it). The classifier should not let the stale
+    // classification leak through.
+    const cells = [
+      makeCellConflict({ classification: "both-diverge", vanillaValue: "stale" }),
+    ];
+    const out = classifyCellConflicts(cells, makeBaseline({}));
+    expect(out[0].classification).toBe("no-baseline");
+    expect(out[0].vanillaValue).toBeUndefined();
   });
 });
