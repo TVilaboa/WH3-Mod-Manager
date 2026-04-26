@@ -8,6 +8,7 @@ import { faStar } from "@fortawesome/free-solid-svg-icons";
 import { FontAwesomeIcon } from "@fortawesome/react-fontawesome";
 import { PiFiles } from "react-icons/pi";
 import {
+  CellConflict,
   DBFileName,
   DBRefOrigin,
   FileAnalysisError,
@@ -21,6 +22,11 @@ import {
 } from "../packFileTypes";
 import { setPackCollisions } from "../appSlice";
 import { applySeverityFilter, SEVERITY_ORDER, SeverityFilter } from "../modCompat/severityRanker";
+import {
+  countCellConflicts,
+  filterGroupedCellConflictsByEnabledMods,
+  groupCellConflictsByPackPair,
+} from "../modCompat/cellConflictGrouping";
 import groupBy from "object.groupby";
 import { useLocalizations } from "../localizationContext";
 import { vanillaPackNames } from "../supportedGames";
@@ -353,6 +359,22 @@ const CompatScreen = memo(() => {
     (acc, curr) => acc + Object.values(curr).reduce((acc2, curr2) => acc2 + Object.values(curr2).length, 0),
     0
   );
+
+  // Phase 4e — cell-conflict grouping. The detector emits a flat list of
+  // (firstPack, secondPack, table, pk, column) tuples; for the panel we
+  // need the same firstPack → secondPack → table tree the Tables tab uses
+  // so headers collapse repeated context. The severity filter has already
+  // run upstream via `applySeverityFilter`, so this code path doesn't need
+  // to know about it.
+  const rawGroupedPackCellConflicts = groupCellConflictsByPackPair(
+    packCollisions.packCellConflicts ?? []
+  );
+  const groupedPackCellConflicts = useEnabledModsOnly
+    ? filterGroupedCellConflictsByEnabledMods(rawGroupedPackCellConflicts, (packName) =>
+        enabledMods.some((iterMod) => iterMod.name == packName)
+      )
+    : rawGroupedPackCellConflicts;
+  const numPackCellConflicts = countCellConflicts(groupedPackCellConflicts);
 
   // console.log("groupedScriptListenerCollisions", groupedScriptListenerCollisions);
 
@@ -783,6 +805,175 @@ const CompatScreen = memo(() => {
                             });
                           });
                       })}
+                </div>
+              </Tabs.Item>
+              <Tabs.Item title={`${localized.cellConflicts} (${numPackCellConflicts})`}>
+                <div className="leading-relaxed dark:text-gray-300 relative">
+                  <span className="absolute top-[-2.5rem] flex-col right-0 flex items-center gap-4">
+                    <div className="flex items-center">
+                      <input
+                        type="checkbox"
+                        id="compat-enabled-mod-only-cell-conflicts"
+                        checked={useEnabledModsOnly}
+                        onChange={() => toggleUseEnabledModsOnly()}
+                      ></input>
+                      <label className="ml-2" htmlFor="compat-enabled-mod-only-cell-conflicts">
+                        {localized.enabledModsOnly}
+                      </label>
+                    </div>
+                    <div className="flex items-center">
+                      <select
+                        value={selectedModFilter}
+                        onChange={(e) => setSelectedModFilter(e.target.value)}
+                        className="px-2 py-1 text-sm border border-gray-300 rounded dark:border-gray-600 dark:bg-gray-700 dark:text-white"
+                      >
+                        <option value="">{localized.allMods}</option>
+                        {(() => {
+                          const availableMods = Object.keys(groupedPackCellConflicts);
+                          const modsToShow =
+                            selectedModFilter && !availableMods.includes(selectedModFilter)
+                              ? [...availableMods, selectedModFilter]
+                              : availableMods;
+                          return modsToShow
+                            .sort((firstPackName, secondPackName) => {
+                              const firstPackIndex = sortedMods.indexOf(
+                                sortedMods.find((iterMod) => iterMod.name == firstPackName) as Mod
+                              );
+                              const secondPackIndex = sortedMods.indexOf(
+                                sortedMods.find((iterMod) => iterMod.name == secondPackName) as Mod
+                              );
+                              return firstPackIndex - secondPackIndex;
+                            })
+                            .map((modName) => (
+                              <option key={modName} value={modName}>
+                                {modName}
+                              </option>
+                            ));
+                        })()}
+                      </select>
+                    </div>
+                  </span>
+                  {numPackCellConflicts == 0 && (
+                    <p className="pt-16 text-lg font-normal text-gray-500 lg:text-xl sm:px-16 dark:text-gray-400 text-center">
+                      {localized.noCellConflictsFound}
+                    </p>
+                  )}
+                  {Object.keys(groupedPackCellConflicts)
+                    .filter(
+                      (firstPackName) => selectedModFilter === "" || firstPackName === selectedModFilter
+                    )
+                    .sort((firstPackName, secondPackName) => {
+                      const firstPackIndex = sortedMods.indexOf(
+                        sortedMods.find((iterMod) => iterMod.name == firstPackName) as Mod
+                      );
+                      const secondPackIndex = sortedMods.indexOf(
+                        sortedMods.find((iterMod) => iterMod.name == secondPackName) as Mod
+                      );
+                      return firstPackIndex - secondPackIndex;
+                    })
+                    .map((firstPackName) => {
+                      const byFirst = groupedPackCellConflicts[firstPackName];
+                      let donePackName = false;
+                      return Object.keys(byFirst)
+                        .sort((a, b) => {
+                          const ai = sortedMods.indexOf(sortedMods.find((m) => m.name == a) as Mod);
+                          const bi = sortedMods.indexOf(sortedMods.find((m) => m.name == b) as Mod);
+                          return ai - bi;
+                        })
+                        .map((secondPackName) => {
+                          const byTable = byFirst[secondPackName];
+                          let doneSecondPackName = false;
+                          return Object.keys(byTable)
+                            .sort()
+                            .map((tableName) => {
+                              const conflicts = byTable[tableName];
+                              let doneTableName = false;
+                              return conflicts.map((c: CellConflict) => {
+                                const fragment = (
+                                  <React.Fragment
+                                    key={
+                                      c.firstPackName +
+                                      "|" +
+                                      c.secondPackName +
+                                      "|" +
+                                      c.tableName +
+                                      "|" +
+                                      c.primaryKeyValue +
+                                      "|" +
+                                      c.columnName
+                                    }
+                                  >
+                                    {!donePackName && (
+                                      <div className="mt-4 underline">{firstPackName}</div>
+                                    )}
+                                    {!doneSecondPackName && (
+                                      <div className="ml-4">{secondPackName}</div>
+                                    )}
+                                    {!doneTableName && (
+                                      <div className="ml-12">
+                                        <span className="make-tooltip-inline">
+                                          <Tooltip style="light" content={<p>{localized.dbTable}</p>}>
+                                            <span className="text-center w-full">{tableName}</span>
+                                          </Tooltip>
+                                        </span>
+                                      </div>
+                                    )}
+                                    <div className="ml-20 font-normal">
+                                      <span className="make-tooltip-inline">
+                                        <Tooltip
+                                          style="light"
+                                          content={<p>{c.primaryKeyField}</p>}
+                                        >
+                                          <span>{c.primaryKeyValue}</span>
+                                        </Tooltip>
+                                      </span>
+                                      <span className="ml-2 text-gray-500">/</span>
+                                      <span className="ml-2 italic">{c.columnName}</span>
+                                      {c.classification && c.classification !== "no-baseline" && (
+                                        <span
+                                          className={
+                                            "ml-3 px-2 py-0.5 text-xs rounded " +
+                                            (c.classification === "both-diverge"
+                                              ? "bg-red-200 text-red-900 dark:bg-red-900 dark:text-red-100"
+                                              : c.classification === "one-keeps-vanilla"
+                                                ? "bg-amber-200 text-amber-900 dark:bg-amber-900 dark:text-amber-100"
+                                                : "bg-gray-200 text-gray-900 dark:bg-gray-700 dark:text-gray-100")
+                                          }
+                                        >
+                                          {c.classification === "both-diverge"
+                                            ? localized.cellClassBothDiverge
+                                            : c.classification === "one-keeps-vanilla"
+                                              ? localized.cellClassOneKeepsVanilla
+                                              : c.classification}
+                                        </span>
+                                      )}
+                                    </div>
+                                    <div className="ml-24 text-sm">
+                                      <span className="text-gray-500">{firstPackName}:</span>{" "}
+                                      <span>{c.firstValue}</span>
+                                      <span className="mx-2 text-gray-500">→</span>
+                                      <span className="text-gray-500">{secondPackName}:</span>{" "}
+                                      <span>{c.secondValue}</span>
+                                      {c.vanillaValue !== undefined && (
+                                        <>
+                                          <span className="mx-2 text-gray-500">|</span>
+                                          <span className="text-gray-500">
+                                            {localized.cellVanillaLabel}:
+                                          </span>{" "}
+                                          <span className="italic">{c.vanillaValue}</span>
+                                        </>
+                                      )}
+                                    </div>
+                                  </React.Fragment>
+                                );
+                                doneTableName = true;
+                                doneSecondPackName = true;
+                                donePackName = true;
+                                return fragment;
+                              });
+                            });
+                        });
+                    })}
                 </div>
               </Tabs.Item>
               <Tabs.Item title={`${localized.missingKeys} (${numMissingTableReferences})`}>
