@@ -27,6 +27,11 @@ import { appendPackFileCollisions, removeFromPackFileCollisions } from "./modCom
 import { emptyAllCompatDataCollections, getCompatData } from "./modCompat/packFileCompatManager";
 import { appendPackTableCollisions, removeFromPackTableCollisions } from "./modCompat/packTableCollisions";
 import {
+  getOrBuildVanillaBaseline,
+  VanillaBaseline,
+  VanillaPackSignature,
+} from "./modCompat/vanillaBaseline";
+import {
   fetchModData,
   getContentModInFolder,
   getDataMod,
@@ -3209,6 +3214,54 @@ export const registerIpcMainListeners = (
       vanillaPacks: vanillaSignatureData,
     });
   };
+  // Phase 2b-2: build (or load from cache) the vanilla baseline that lets
+  // the column-diff classifier upgrade `no-baseline` cell conflicts into
+  // `one-keeps-vanilla` / `both-diverge`. Returns `undefined` on any
+  // failure — `getCompatData` then runs without classification, which is
+  // exactly the Phase 4d-without-baseline behaviour. Strictly additive.
+  //
+  // The vanilla packs available here are whatever the lazy read plan
+  // parsed for the current run. Tables not parsed yield no baseline rows
+  // and the classifier falls back to `no-baseline` for those — same as
+  // before this wire-in, never worse. A future phase can opt into a full
+  // vanilla parse on cache miss to guarantee complete coverage.
+  const fetchVanillaBaselineForCompat = async (
+    vanillaPackPaths: string[],
+  ): Promise<VanillaBaseline | undefined> => {
+    try {
+      const headerCache = await loadPackHeaderCache();
+      const currentVanillaSignatures: VanillaPackSignature[] = [];
+      for (const vanillaPackPath of vanillaPackPaths) {
+        const packSig = await getPackSignatureCached(vanillaPackPath, headerCache);
+        if (!packSig) continue;
+        currentVanillaSignatures.push({
+          path: vanillaPackPath,
+          size: packSig.size,
+          mtimeMs: packSig.mtimeMs,
+        });
+      }
+      const vanillaPackPathsSet = new Set(vanillaPackPaths);
+      const vanillaPacksForBaseline = appData.vanillaPacks.filter((pack) =>
+        vanillaPackPathsSet.has(pack.path),
+      );
+      const result = await getOrBuildVanillaBaseline({
+        userDataPath: app.getPath("userData"),
+        game: appData.currentGame,
+        vanillaPacks: vanillaPacksForBaseline,
+        currentVanillaSignatures,
+      });
+      console.log(
+        `getCompatData: vanilla baseline ${result.rebuilt ? "rebuilt" : "cache hit"}`,
+      );
+      return result.baseline;
+    } catch (error) {
+      console.error(
+        "getCompatData: failed to load/build vanilla baseline; cell conflicts will fall back to no-baseline classification",
+        error,
+      );
+      return undefined;
+    }
+  };
   const buildFlowExecutionSignature = async (
     sortedEnabledMods: Mod[],
     startGameOptions: StartGameOptions,
@@ -4404,6 +4457,9 @@ export const registerIpcMainListeners = (
         true,
       );
     }
+
+    const vanillaBaseline = await fetchVanillaBaselineForCompat(vanillaPackPaths);
+
     const packCollisions = getCompatData(
       appData.packsData,
       (currentIndex, maxIndex, firstPackName, secondPackName, type) => {
@@ -4415,6 +4471,7 @@ export const registerIpcMainListeners = (
           type,
         } as PackCollisionsCheckProgressData);
       },
+      vanillaBaseline,
     );
     if (compatSignature) {
       compatCheckCache = {
