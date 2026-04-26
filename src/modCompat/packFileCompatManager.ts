@@ -17,6 +17,8 @@ import { findPackTableCollisions } from "./packTableCollisions";
 import { partitionIntraModFindings } from "./intraModSuppression";
 import { partitionVanillaCoexistence } from "./vanillaCoexistenceSuppression";
 import { rankPackCollisions } from "./severityRanker";
+import { classifyCellConflicts, findColumnLevelDiffs } from "./columnLevelDiff";
+import { VanillaBaseline } from "./vanillaBaseline";
 
 export async function getCompatDataWithWorker(packsData: Pack[]): Promise<PackCollisions> {
   return await new Promise<PackCollisions>((resolve, reject) => {
@@ -39,7 +41,8 @@ export function getCompatData(
     firstPackName: string,
     secondPackName: string,
     type: PackCollisionCheckType
-  ) => void
+  ) => void,
+  baseline?: VanillaBaseline
 ): PackCollisions {
   const { missingRefs, uniqueIdsCollisions, scriptListenerCollisions, packFileAnalysisErrors } =
     findPackTableMissingReferencesAndRunAnalysis(packsData, onPackChecked);
@@ -74,12 +77,32 @@ export function getCompatData(
     appData.allVanillaPackNames
   );
 
+  // Phase 4d — column-level diff runs AFTER both suppression passes so we
+  // never spend cycles on suppressed row collisions, and so the cell-level
+  // findings honour the same intra-mod / vanilla-coexistence rules the rest
+  // of the report does. Baseline-aware classification is optional: when the
+  // caller passes a baseline we upgrade `no-baseline` findings to
+  // `one-keeps-vanilla` / `both-diverge`, otherwise every cell conflict
+  // stays at the structural-only severity floor (Medium per the ranker).
+  const structuralCellConflicts = findColumnLevelDiffs(
+    packsData,
+    afterSuppression.packTableCollisions ?? []
+  );
+  const packCellConflicts = baseline
+    ? classifyCellConflicts(structuralCellConflicts, baseline)
+    : structuralCellConflicts;
+
+  const withCellConflicts: PackCollisions = {
+    ...afterSuppression,
+    packCellConflicts,
+  };
+
   // Severity ranking runs AFTER both suppression passes so the histogram
   // reflects what the user actually sees (PLAN §4.5). Pure, deterministic,
   // and fully additive — the returned object keeps every existing field.
-  const { histogram, annotations } = rankPackCollisions(afterSuppression);
+  const { histogram, annotations } = rankPackCollisions(withCellConflicts);
   return {
-    ...afterSuppression,
+    ...withCellConflicts,
     severityHistogram: histogram,
     severityAnnotations: annotations,
   };
