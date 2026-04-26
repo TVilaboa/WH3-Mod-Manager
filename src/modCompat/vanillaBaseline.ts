@@ -21,17 +21,45 @@ export interface VanillaBaselinePayload {
   vanillaPackSignatures: VanillaPackSignature[];
   /**
    * tableName → sorted list of all PK-field key values observed across
-   * vanilla packs. Presence-only fidelity (PLAN §10 Phase 2). A later
-   * baseline v2 (Phase 4) will layer column values on top of this.
+   * vanilla packs. Presence-only fidelity (PLAN §10 Phase 2). Driven by
+   * `gameToReferences` so the missing-ref / vanilla-coexistence detectors
+   * see exactly the same key surface area they did in v1.
    */
   knownTableKeys: Record<string, string[]>;
+  /**
+   * Phase 4 (baseline v2): tableName → primaryKeyValue → columnName → value.
+   *
+   * Populated for every single-key DB table encountered in vanilla packs
+   * (broader scope than `knownTableKeys`, which only covers referenceable
+   * tables). The column-level diff classifier consumes this to upgrade
+   * "no-baseline" cell conflicts into "one-keeps-vanilla" / "both-diverge"
+   * / "both-equal-vanilla-but-redundant".
+   *
+   * Empty stringified values are dropped on the way in (matching the v1
+   * `knownTableKeys` convention) — callers treat "absent" and "empty" as
+   * the same thing, which they are post-`resolveKeyValue`.
+   */
+  vanillaCellValues: Record<string, Record<string, Record<string, string>>>;
 }
 
 export interface VanillaBaseline {
   knownTableKeys: Map<string, Set<string>>;
+  /**
+   * Reference to `payload.vanillaCellValues`. We don't materialize into
+   * Maps because the lookup pattern is `record[t]?.[pk]?.[col]` and that
+   * works equally well on plain Records — saves the per-launch
+   * Map-conversion walk over millions of cells.
+   */
+  vanillaCellValues: Record<string, Record<string, Record<string, string>>>;
 }
 
-export const VANILLA_BASELINE_CACHE_VERSION = 1;
+/**
+ * Bumped to 2 for Phase 4: payload now carries `vanillaCellValues`.
+ * Existing v1 caches are rejected at load time and rebuilt on the next
+ * launch — that's the migration. No on-disk schema migration is needed
+ * because the cache is fully regeneratable from the vanilla packs.
+ */
+export const VANILLA_BASELINE_CACHE_VERSION = 2;
 export const VANILLA_BASELINE_CACHE_FILE = "vanilla-conflict-analyzer-baseline.bin";
 
 export const vanillaPackSignatureFromStat = (
@@ -80,7 +108,13 @@ export function extractVanillaBaselinePayload(
   onProgress?: (current: number, total: number, packName: string) => void
 ): VanillaBaselinePayload {
   const tablesToKeyFieldNames = gameToReferences[game] || {};
-  const accumulator: Record<string, Set<string>> = {};
+  // v1 surface: presence-only key set, scoped to gameToReferences.
+  const knownKeyAccumulator: Record<string, Set<string>> = {};
+  // v2 surface: column values for every single-key table we encounter.
+  // Broader scope than v1 — the column-diff consumer needs vanilla values
+  // for any single-key table mods can collide on, not just those reachable
+  // through gameToReferences.
+  const cellValueAccumulator: Record<string, Record<string, Record<string, string>>> = {};
 
   for (let i = 0; i < vanillaPacks.length; i++) {
     const pack = vanillaPacks[i];
@@ -97,9 +131,6 @@ export function extractVanillaBaselinePayload(
       }
       if (!dbName) continue;
 
-      const keyFieldNames = tablesToKeyFieldNames[dbName];
-      if (!keyFieldNames || keyFieldNames.length === 0) continue;
-
       let dbVersion;
       try {
         dbVersion = getDBVersionByTableName(packFile, dbName);
@@ -115,20 +146,77 @@ export function extractVanillaBaselinePayload(
         continue;
       }
 
+      // v1 — known keys for referenceable tables.
+      const keyFieldNames = tablesToKeyFieldNames[dbName];
+      const trackKnownKeys = !!keyFieldNames && keyFieldNames.length > 0;
+
+      // v2 — single-key tables only. The column-diff detector (and
+      // packTableCollisions upstream of it) skips multi-key tables, so
+      // recording them here would be wasted space. Identifying the PK
+      // field once per packFile is cheap.
+      const keyFields = dbVersion.fields.filter((f) => f.is_key);
+      const singleKeyField = keyFields.length === 1 ? keyFields[0] : undefined;
+      const singleKeyIdx = singleKeyField
+        ? dbVersion.fields.findIndex((f) => f === singleKeyField)
+        : -1;
+
       for (let r = 0; r < chunkedRows.length; r++) {
-        for (let j = 0; j < chunkedRows[r].length; j++) {
+        const row = chunkedRows[r];
+
+        // v2 PK lookup once per row, before column walk.
+        let pkResolved: string | undefined;
+        if (singleKeyField && singleKeyIdx >= 0) {
+          const pkCell = row[singleKeyIdx];
+          if (pkCell) {
+            try {
+              pkResolved = resolveKeyValue(singleKeyField.field_type, pkCell.fields);
+            } catch {
+              pkResolved = undefined;
+            }
+            if (pkResolved === "") pkResolved = undefined;
+          }
+        }
+
+        for (let j = 0; j < row.length; j++) {
           const dbField = dbVersion.fields[j];
           if (!dbField) continue;
-          if (!keyFieldNames.includes(dbField.name)) continue;
-          let resolved: string;
-          try {
-            resolved = resolveKeyValue(dbField.field_type, chunkedRows[r][j].fields);
-          } catch {
-            continue;
+
+          let resolved: string | undefined;
+          const resolveOnce = () => {
+            if (resolved !== undefined) return resolved;
+            try {
+              resolved = resolveKeyValue(dbField.field_type, row[j].fields);
+            } catch {
+              resolved = "";
+            }
+            return resolved;
+          };
+
+          // v1 path — referenceable key fields only.
+          if (trackKnownKeys && keyFieldNames!.includes(dbField.name)) {
+            const v = resolveOnce();
+            if (v !== "") {
+              knownKeyAccumulator[dbName] = knownKeyAccumulator[dbName] || new Set<string>();
+              knownKeyAccumulator[dbName].add(v);
+            }
           }
-          if (resolved === "") continue;
-          accumulator[dbName] = accumulator[dbName] || new Set<string>();
-          accumulator[dbName].add(resolved);
+
+          // v2 path — every non-key column on a single-key table. The
+          // PK column itself is already tracked by `knownTableKeys`
+          // (when applicable), and packCellConflicts dedupes by column
+          // name, so re-storing the PK on the per-cell record would
+          // just bloat the cache.
+          if (pkResolved !== undefined && !dbField.is_key) {
+            const v = resolveOnce();
+            if (v !== "") {
+              cellValueAccumulator[dbName] = cellValueAccumulator[dbName] || {};
+              cellValueAccumulator[dbName][pkResolved] =
+                cellValueAccumulator[dbName][pkResolved] || {};
+              // Last-write-wins on duplicate (table, pk, col) within a
+              // pack — shouldn't happen for sane vanilla data.
+              cellValueAccumulator[dbName][pkResolved][dbField.name] = v;
+            }
+          }
         }
       }
     }
@@ -137,7 +225,7 @@ export function extractVanillaBaselinePayload(
   if (onProgress) onProgress(vanillaPacks.length, vanillaPacks.length, "");
 
   const knownTableKeys: Record<string, string[]> = {};
-  for (const [tableName, keys] of Object.entries(accumulator)) {
+  for (const [tableName, keys] of Object.entries(knownKeyAccumulator)) {
     knownTableKeys[tableName] = [...keys].sort();
   }
 
@@ -146,6 +234,7 @@ export function extractVanillaBaselinePayload(
     game,
     vanillaPackSignatures: sortSignatures(vanillaPackSignatures),
     knownTableKeys,
+    vanillaCellValues: cellValueAccumulator,
   };
 }
 
@@ -154,7 +243,32 @@ export function materializeBaseline(payload: VanillaBaselinePayload): VanillaBas
   for (const [tableName, keys] of Object.entries(payload.knownTableKeys)) {
     knownTableKeys.set(tableName, new Set(keys));
   }
-  return { knownTableKeys };
+  return {
+    knownTableKeys,
+    // payload.vanillaCellValues is plain JSON; pass it through. Older v1
+    // payloads (rejected at load) wouldn't have this field — guard so
+    // any in-memory v1→v2 transition path stays consistent.
+    vanillaCellValues: payload.vanillaCellValues ?? {},
+  };
+}
+
+/**
+ * Fast (table, primaryKey, column) lookup for the column-diff classifier.
+ * Returns `undefined` when any layer is missing (no entry in baseline).
+ * Empty stringified values were dropped at extraction time, so a defined
+ * return is always non-empty.
+ */
+export function lookupVanillaCellValue(
+  baseline: VanillaBaseline,
+  tableName: string,
+  primaryKeyValue: string,
+  columnName: string
+): string | undefined {
+  const tableMap = baseline.vanillaCellValues[tableName];
+  if (!tableMap) return undefined;
+  const rowMap = tableMap[primaryKeyValue];
+  if (!rowMap) return undefined;
+  return rowMap[columnName];
 }
 
 /**
